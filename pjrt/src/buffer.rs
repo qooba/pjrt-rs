@@ -469,7 +469,7 @@ impl CopyRawToHostFuture {
 
         let callback = self
             .future_ready_callback
-            .ok_or_else(|| crate::Error::NullFunctionPointer("future_ready_callback"))?;
+            .ok_or(crate::Error::NullFunctionPointer("future_ready_callback"))?;
 
         unsafe { callback(&mut args) };
         Ok(())
@@ -540,7 +540,9 @@ impl DonateWithControlDependency {
 
         let callback = self
             .dependency_ready_callback
-            .ok_or_else(|| crate::Error::NullFunctionPointer("dependency_ready_callback"))?;
+            .ok_or(crate::Error::NullFunctionPointer(
+                "dependency_ready_callback",
+            ))?;
 
         unsafe { callback(&mut args) };
         Ok(())

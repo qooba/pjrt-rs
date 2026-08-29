@@ -24,11 +24,14 @@
 //! cargo run --example stub_extensions
 //! ```
 
+use pjrt::ProgramFormat::MLIR;
 use pjrt::{
-    self, Client, CrossHostTransfersExtension, ExampleExtension, ExecutableMetadataExtension,
-    HostAllocatorExtension, MegascaleExtension, Result, TpuExecutableExtension,
-    TpuTopologyExtension,
+    self, Client, CompileOptions, CrossHostTransfersExtension, ExampleExtension,
+    ExecutableMetadataExtension, HostAllocatorExtension, MegascaleExtension, Program, Result,
+    SerializedExecutable, TpuExecutableExtension, TpuTopologyExtension,
 };
+
+const CODE: &[u8] = include_bytes!("prog_f32.mlir");
 
 fn main() -> Result<()> {
     let plugin_path = std::env::var("PJRT_PLUGIN_PATH")
@@ -50,10 +53,10 @@ fn main() -> Result<()> {
     demonstrate_host_allocator(&api, &client);
 
     // ── TpuTopology ─────────────────────────────────────────────────
-    demonstrate_tpu_topology(&api);
+    demonstrate_tpu_topology(&api, &client);
 
     // ── TpuExecutable ───────────────────────────────────────────────
-    demonstrate_tpu_executable(&api);
+    demonstrate_tpu_executable(&api, &client);
 
     // ── Megascale ───────────────────────────────────────────────────
     demonstrate_megascale(&api);
@@ -110,86 +113,112 @@ fn demonstrate_host_allocator(api: &pjrt::Api, client: &Client) {
 }
 
 /// Demonstrates the TpuTopology extension for querying TPU topology information.
-fn demonstrate_tpu_topology(api: &pjrt::Api) {
+///
+/// Verified against real TPU hardware (v5e-1, via `libtpu.so`) -- see this repo's
+/// PR description for the exact `colab`-based reproduction steps. Previously this
+/// function only printed the API surface as text, since exercising it needs a real
+/// `TopologyDescription`, which only a TPU plugin provides.
+fn demonstrate_tpu_topology(api: &pjrt::Api, client: &Client) {
     println!("TpuTopology Extension");
     println!("---------------------");
 
-    match api.get_extension::<TpuTopologyExtension>() {
-        Some(_ext) => {
-            println!("  Available: yes");
+    let Some(ext) = api.get_extension::<TpuTopologyExtension>() else {
+        println!("  Not available in this plugin (requires TPU).");
+        println!();
+        return;
+    };
+    println!("  Available: yes");
 
-            // TpuTopology methods require a TopologyDescription, which is only
-            // available from a TPU plugin. Show the API surface that would be used:
-            println!("  API methods available:");
-            println!("    Subslice ops:   subslice(), is_subslice_topology(),");
-            println!("                    subslice_device_id_from_full_device_id(),");
-            println!("                    replace_host_bounds()");
-            println!("    Boolean:        is_enhanced_barrier_enabled(),");
-            println!("                    has_limited_ici_connectivity(),");
-            println!("                    is_reachable_over_limited_ici()");
-            println!("    Counts:         process_count(), chips_per_process(),");
-            println!("                    core_count_per_chip(), chip_count(),");
-            println!("                    core_count(), logical_device_count(),");
-            println!("                    logical_device_count_per_process(),");
-            println!("                    logical_device_count_per_chip(),");
-            println!("                    core_count_per_process()");
-            println!("    IDs:            process_ids(), logical_device_ids_on_process(),");
-            println!("                    proc_id_and_idx_on_proc_for_chip(),");
-            println!("                    proc_id_and_idx_on_proc_for_logi_device()");
-            println!("    Coordinates:    process_coord_from_id(), chip_id_from_coord(),");
-            println!("                    logical_device_id_from_chip_coord_and_idx(),");
-            println!("                    chip_coord_and_idx_for_logi_device()");
-            println!("    Bounds:         chips_per_process_bounds(), chip_bounds(),");
-            println!("                    process_bounds()");
-            println!("    Config:         get_routing_strategy(), get_slice_config(),");
-            println!("                    get_slice_configs(), get_default_platform_config()");
-
-            // Usage snippet (requires a real TPU TopologyDescription):
-            // ```
-            // let topology = api.topology_description()?;
-            // let count = ext.process_count(&topology)?;
-            // let chips = ext.chip_count(&topology)?;
-            // let strategy = ext.get_routing_strategy(&topology, 256)?;
-            // ```
+    let topology = match client.topology() {
+        Ok(topology) => topology,
+        Err(e) => {
+            println!("  client.topology() error: {e}");
+            println!();
+            return;
         }
-        None => println!("  Not available in this plugin (requires TPU)."),
+    };
+
+    match ext.process_count(&topology) {
+        Ok(n) => println!("  process_count: {n}"),
+        Err(e) => println!("  process_count error: {e}"),
+    }
+    match ext.chip_count(&topology) {
+        Ok(n) => println!("  chip_count: {n}"),
+        Err(e) => println!("  chip_count error: {e}"),
+    }
+    match ext.core_count(&topology) {
+        Ok(n) => println!("  core_count: {n}"),
+        Err(e) => println!("  core_count error: {e}"),
+    }
+    match ext.logical_device_count(&topology) {
+        Ok(n) => println!("  logical_device_count: {n}"),
+        Err(e) => println!("  logical_device_count error: {e}"),
+    }
+    match ext.get_routing_strategy(&topology, 256) {
+        Ok(s) => println!("  routing_strategy: {s}"),
+        Err(e) => println!("  get_routing_strategy error: {e}"),
     }
     println!();
 }
 
 /// Demonstrates the TpuExecutable extension for TPU-specific executable introspection.
-fn demonstrate_tpu_executable(api: &pjrt::Api) {
+///
+/// Verified against real TPU hardware (v5e-1, via `libtpu.so`) -- see this repo's
+/// PR description for the exact `colab`-based reproduction steps. Previously this
+/// function only printed the API surface as text, since exercising it needs a real
+/// serialized TPU executable, which only a TPU plugin can produce.
+fn demonstrate_tpu_executable(api: &pjrt::Api, client: &Client) {
     println!("TpuExecutable Extension");
     println!("-----------------------");
 
-    match api.get_extension::<TpuExecutableExtension>() {
-        Some(_ext) => {
-            println!("  Available: yes");
-            println!("  API methods available:");
-            println!("    get_target_arguments(serialized_exec) -> OwnedTargetArguments");
-            println!(
-                "    get_core_program_abi_version(serialized_exec) -> OwnedCoreProgramAbiVersion"
-            );
-            println!("    get_hlo_module_with_config(serialized_exec) -> OwnedHloModuleWithConfig");
-            println!();
-            println!("  Return types use RAII — owned data is freed on Drop:");
-            println!("    OwnedTargetArguments::as_bytes() -> &[u8]");
-            println!("    OwnedCoreProgramAbiVersion::as_bytes() -> &[u8]");
-            println!("    OwnedHloModuleWithConfig::as_bytes() -> &[u8]");
+    let Some(ext) = api.get_extension::<TpuExecutableExtension>() else {
+        println!("  Not available in this plugin (requires TPU).");
+        println!();
+        return;
+    };
+    println!("  Available: yes");
 
-            // Usage snippet (requires a real TPU serialized executable):
-            // ```
-            // let serialized: &[u8] = /* serialized TPU executable */;
-            // let args = ext.get_target_arguments(serialized)?;
-            // println!("target args: {} bytes", args.as_bytes().len());
-            //
-            // let version = ext.get_core_program_abi_version(serialized)?;
-            // println!("ABI version: {} bytes", version.as_bytes().len());
-            // ```
+    let serialized = match compile_example_executable(api, client) {
+        Ok(serialized) => serialized,
+        Err(e) => {
+            println!("  compile error: {e}");
+            println!();
+            return;
         }
-        None => println!("  Not available in this plugin (requires TPU)."),
+    };
+    let bytes = serialized.bytes();
+
+    match ext.get_target_arguments(bytes) {
+        Ok(data) => println!("  get_target_arguments: {} bytes", data.as_bytes().len()),
+        Err(e) => println!("  get_target_arguments error: {e}"),
+    }
+    match ext.get_core_program_abi_version(bytes) {
+        Ok(data) => println!(
+            "  get_core_program_abi_version: {} bytes",
+            data.as_bytes().len()
+        ),
+        Err(e) => println!("  get_core_program_abi_version error: {e}"),
+    }
+    match ext.get_hlo_module_with_config(bytes) {
+        Ok(data) => println!(
+            "  get_hlo_module_with_config: {} bytes",
+            data.as_bytes().len()
+        ),
+        Err(e) => println!("  get_hlo_module_with_config error: {e}"),
     }
     println!();
+}
+
+/// Compiles the bundled `prog_f32.mlir` sample to a portable `Executable` (not a
+/// device-loaded `LoadedExecutable`) and serializes it -- the same shape of
+/// serialized bytes `PJRT_Executable_DeserializeAndLoad` consumes, and what the
+/// TpuExecutable extension's methods above expect as input.
+fn compile_example_executable(api: &pjrt::Api, client: &Client) -> Result<SerializedExecutable> {
+    let topology = client.topology()?;
+    let program = Program::new(MLIR, CODE);
+    let compile_options = CompileOptions::new();
+    let executable = api.compile(&program, &topology, compile_options, Some(client))?;
+    executable.serialize()
 }
 
 /// Demonstrates the Megascale extension for large-scale distributed training.

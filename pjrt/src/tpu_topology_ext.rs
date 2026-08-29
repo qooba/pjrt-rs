@@ -824,7 +824,17 @@ impl TpuTopologyExtension {
         let err = unsafe { ext_fn(&mut args) };
         self.api.err_or(err, ())?;
 
-        let actual_len = args.routing_strategy_len.min(max_len);
+        // `PJRT_TpuTopology_GetRoutingStrategy_Args::routing_strategy_len` is an
+        // input-only field (the caller-provided buffer capacity) -- the C struct
+        // has no separate output-length field, and the plugin never writes back
+        // into it. `args.routing_strategy_len.min(max_len)` was therefore always a
+        // no-op (both sides equal `max_len`), returning the full, uninitialized
+        // buffer padded past the real (null-terminated, C-string convention)
+        // result. Confirmed directly on real TPU hardware: a real plugin returned
+        // `"mesh"` with ~250 trailing garbage bytes before this fix. Find the NUL
+        // terminator instead; fall back to the full buffer if the plugin ever
+        // returns a non-terminated string.
+        let actual_len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         buf.truncate(actual_len);
         Ok(Cow::Owned(String::from_utf8_lossy(&buf).into_owned()))
     }
@@ -986,6 +996,52 @@ mod tests {
         let result = wrapper.process_count(&topo);
         assert!(result.is_err());
         // Prevent drop from calling destroy on null ptr
+        std::mem::forget(topo);
+    }
+
+    #[test]
+    fn test_get_routing_strategy_trims_at_nul() {
+        // Regression test for a bug found verifying this extension against real
+        // TPU hardware: `routing_strategy_len` is an input-only buffer-capacity
+        // field in the real C struct (no output-length field exists), so the
+        // previous `args.routing_strategy_len.min(max_len)` truncation was a
+        // no-op that returned the whole buffer, trailing garbage and all, past
+        // the real (NUL-terminated) string. A real plugin returned `"mesh"`
+        // followed by ~250 bytes of uninitialized buffer before this fix.
+        unsafe extern "C" fn fake_get_routing_strategy(
+            args: *mut PJRT_TpuTopology_GetRoutingStrategy_Args,
+        ) -> *mut pjrt_sys::PJRT_Error {
+            unsafe {
+                let args = &mut *args;
+                let strategy = b"mesh\0";
+                std::ptr::copy_nonoverlapping(
+                    strategy.as_ptr() as *const i8,
+                    args.routing_strategy,
+                    strategy.len(),
+                );
+            }
+            std::ptr::null_mut()
+        }
+
+        let api = unsafe { Api::empty_for_testing() };
+        let mut ext: PJRT_TpuTopology_Extension = unsafe { std::mem::zeroed() };
+        ext.base.struct_size = std::mem::size_of::<PJRT_TpuTopology_Extension>();
+        ext.base.type_ = ExtensionType::TpuTopology.to_raw();
+        ext.get_routing_strategy = Some(fake_get_routing_strategy);
+        let wrapper = unsafe {
+            TpuTopologyExtension::from_raw(
+                &mut ext.base as *mut pjrt_sys::PJRT_Extension_Base,
+                &api,
+            )
+        }
+        .unwrap();
+        let topo = TopologyDescription {
+            api: api.clone(),
+            client: None,
+            ptr: std::ptr::null_mut(),
+        };
+        let result = wrapper.get_routing_strategy(&topo, 256).unwrap();
+        assert_eq!(result, "mesh");
         std::mem::forget(topo);
     }
 
